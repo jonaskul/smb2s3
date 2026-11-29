@@ -55,6 +55,16 @@
   // ─── Login ──────────────────────────────────────────────────────────────────
   const loginSubmit = loginForm.querySelector("button[type=submit]");
 
+  // A login submitted before this script ran is posted by the browser itself
+  // and comes back as /?login=failed on bad credentials. Older versions of the
+  // form used GET, which put the password in the URL, so drop any query string
+  // from the address bar as well.
+  if (new URLSearchParams(location.search).get("login") === "failed") {
+    loginError.textContent = "Invalid credentials";
+    loginError.hidden = false;
+  }
+  if (location.search) history.replaceState(null, "", location.pathname);
+
   loginForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     loginError.hidden = true;

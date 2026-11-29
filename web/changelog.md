@@ -1,3 +1,7 @@
+## 2026-05-03h
+- Fix: signing in before the page had fully loaded put the username and password in the URL
+- Credentials left in the address bar by the old behaviour are cleared on load
+
 ## 2026-05-03g
 - Dashboard reuses cache-size readings for 30 s instead of scanning the cache every 3 s
 - Fresh installs now get the favicon

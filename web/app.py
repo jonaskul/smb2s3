@@ -11,7 +11,7 @@ import time
 import urllib.request
 from functools import wraps
 
-from flask import Flask, Response, jsonify, request, send_from_directory, session
+from flask import Flask, Response, jsonify, redirect, request, send_from_directory, session
 
 app = Flask(__name__, static_folder="static")
 
@@ -221,10 +221,18 @@ def _verify_password(password: str) -> bool:
 
 @app.route("/login", methods=["POST"])
 def login():
-    data = request.get_json(silent=True) or {}
+    # The login form also posts here directly when it is submitted before
+    # app.js has run (method="post" in index.html). That path sends form
+    # fields instead of JSON and gets a redirect back to the page.
+    from_form = not request.is_json
+    data = request.form if from_form else (request.get_json(silent=True) or {})
     cfg = _load_conf()
-    if data.get("username") == cfg.get("username") and _verify_password(data.get("password", "")):
+    ok = data.get("username") == cfg.get("username") and _verify_password(data.get("password", ""))
+    if ok:
         session["logged_in"] = True
+    if from_form:
+        return redirect("/" if ok else "/?login=failed", code=303)
+    if ok:
         return jsonify({"ok": True})
     return jsonify({"error": "Invalid credentials"}), 401
 
