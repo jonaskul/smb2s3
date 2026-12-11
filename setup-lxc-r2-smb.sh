@@ -105,8 +105,22 @@ run_wizard() {
     read -r _input
     _sanitized="${_input//[^a-zA-Z0-9_.-]/}"
     WEB_ADMIN_USER="${_sanitized:-admin}"
-    ask "Web UI admin password:"
-    read -r WEB_ADMIN_PASSWORD
+    # -s: the password is not shown on screen, nor left in the scrollback.
+    while true; do
+        ask "Web UI admin password (at least 6 characters, not shown):"
+        read -rs WEB_ADMIN_PASSWORD
+        echo
+        if [[ ${#WEB_ADMIN_PASSWORD} -lt 6 ]]; then
+            warn "Password must be at least 6 characters."
+            continue
+        fi
+        ask "Repeat password:"
+        read -rs _pw_confirm
+        echo
+        [[ "$WEB_ADMIN_PASSWORD" == "$_pw_confirm" ]] && break
+        warn "Passwords do not match, try again."
+    done
+    unset _pw_confirm
     echo
 
     validate_wizard_input
@@ -278,17 +292,17 @@ setup_web_ui() {
 
     exec_ct "mkdir -p /opt/smb2s3/static /etc/smb2s3"
 
-    # Base64-encode password to safely pass it into pct exec python3 -c
-    local pw_b64
-    pw_b64=$(printf '%s' "$WEB_ADMIN_PASSWORD" | base64 -w0)
+    # The password goes in on stdin, so it never shows up in a process list
+    # on the host or in the container.
     local user_safe="${WEB_ADMIN_USER//[^a-zA-Z0-9_.-]/}"
-    pct exec "$VMID" -- python3 -c "
-import hashlib, os, base64, secrets
-pw = base64.b64decode('${pw_b64}').decode()
+    printf '%s' "$WEB_ADMIN_PASSWORD" | pct exec "$VMID" -- python3 -c "
+import hashlib, os, secrets, sys
+pw = sys.stdin.read()
 salt = os.urandom(16).hex()
 h = hashlib.pbkdf2_hmac('sha256', pw.encode(), bytes.fromhex(salt), 260000).hex()
 secret = secrets.token_hex(32)
-with open('/etc/smb2s3/admin.conf', 'w') as f:
+fd = os.open('/etc/smb2s3/admin.conf', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w') as f:
     f.write(f'username=${user_safe}\nsalt={salt}\nhash={h}\nsession_secret={secret}\n')
 os.chmod('/etc/smb2s3/admin.conf', 0o600)
 "
@@ -336,7 +350,7 @@ print_summary() {
     printf "${GREEN}║${NC}  CT ID:       %-41s${GREEN}║${NC}\n" "$VMID ($CT_HOSTNAME)"
     printf "${GREEN}║${NC}  IP:          %-41s${GREEN}║${NC}\n" "$lxc_ip"
     printf "${GREEN}║${NC}  Web UI:      %-41s${GREEN}║${NC}\n" "http://${lxc_ip}:8080"
-    printf "${GREEN}║${NC}  Web login:   %-41s${GREEN}║${NC}\n" "${WEB_ADMIN_USER} / ${WEB_ADMIN_PASSWORD}"
+    printf "${GREEN}║${NC}  Web login:   %-41s${GREEN}║${NC}\n" "${WEB_ADMIN_USER} / (the password you chose)"
     echo -e "${GREEN}╠══════════════════════════════════════════════════════════╣${NC}"
     echo -e "${GREEN}║  Open the web UI to add your first R2 share.             ║${NC}"
     echo -e "${GREEN}╚══════════════════════════════════════════════════════════╝${NC}"
