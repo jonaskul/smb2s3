@@ -90,13 +90,20 @@ Rclone also evicts uploaded files automatically after ~1 hour. The button is use
 
 ### Version and updates
 
-The topbar shows the installed version. When a newer version is available on GitHub, an **↑ Update** button appears. Clicking it shows a changelog of what's new, then asks for confirmation before running the update. The page reloads automatically when the service is back up.
+The topbar shows the installed version. When a newer [release](https://github.com/jonaskul/smb2s3/releases) is out, an **↑ Update** button appears. Clicking it shows a changelog of what's new, then asks for confirmation before running the update. The page reloads automatically when the service is back up.
+
+Updates install the latest GitHub release, never the main branch. The release's tarball is checked against the SHA-256 checksum published with it before anything is installed, and nothing is replaced until the whole release has arrived.
 
 To update from the terminal:
 
 ```bash
-smb2s3-update
+smb2s3-update              # the latest release
+smb2s3-update 2026-12-12   # a given release, e.g. to go back one
 ```
+
+### Making a release
+
+Bump `web/version` and add a matching `## <version>` entry at the top of `web/changelog.md` on main. Then make a release on GitHub's Releases page with a new tag equal to that version (for example `2026-12-12`). The Release workflow checks the code, packs `smb2s3-<version>.tar.gz` with its `.sha256` and attaches both to the release.
 
 ## Disk sizing
 

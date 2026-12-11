@@ -1,3 +1,7 @@
+## 2026-12-12
+- Updates now install the latest GitHub release instead of whatever is on main, and check the download against the release's SHA-256 checksum before installing
+- New installs set up the web UI from the latest release the same way
+
 ## 2026-05-03h
 - Fix: signing in before the page had fully loaded put the username and password in the URL
 - Credentials left in the address bar by the old behaviour are cleared on load

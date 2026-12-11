@@ -1,0 +1,56 @@
+name: Release
+# Make a release on GitHub's Releases page with a new tag equal to web/version
+# (for example 2026-12-12, or v2026-12-12): the checks run, and
+# smb2s3-<version>.tar.gz with its .sha256 is attached to the release.
+# The in-app Update button and smb2s3-update install from that tarball.
+on:
+  push:
+    tags: ["*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag names web/version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(cat web/version)"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match web/version ($version). Bump web/version on main first, or tag the commit that has it."
+            exit 1
+          fi
+
+      - name: Checks
+        run: |
+          python3 -m py_compile web/app.py
+          node --check web/static/app.js
+          bash -n setup-lxc-r2-smb.sh scripts/smb2s3-update scripts/package.sh
+          python3 .github/scripts/check_ids.py
+          test "$(head -n1 web/changelog.md)" = "## $(cat web/version)"
+
+      - name: Pack
+        run: scripts/package.sh "$GITHUB_REF_NAME"
+
+      - name: Check the tarball
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum -c "smb2s3-$v.tar.gz.sha256")
+          tar -tzf "dist/smb2s3-$v.tar.gz"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          files=("dist/smb2s3-$v.tar.gz" "dist/smb2s3-$v.tar.gz.sha256")
+          # The release may have been made on GitHub's page with a new tag: then add to it.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "smb2s3 $v" --generate-notes
+          fi

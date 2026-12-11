@@ -21,8 +21,9 @@ RCLONE_BIN       = "/usr/bin/rclone"
 RCLONE_CONF_PFX  = "/etc/rclone-"   # {name}.conf
 MOUNT_PREFIX     = "/mnt/r2-"
 VERSION_FILE     = "/etc/smb2s3/version"
-VERSION_URL      = "https://raw.githubusercontent.com/jonaskul/smb2s3/main/web/version"
-CHANGELOG_URL    = "https://raw.githubusercontent.com/jonaskul/smb2s3/main/web/changelog.md"
+# Updates come from the latest GitHub release, never from main.
+LATEST_RELEASE_URL = "https://api.github.com/repos/jonaskul/smb2s3/releases/latest"
+CHANGELOG_URL      = "https://raw.githubusercontent.com/jonaskul/smb2s3/{tag}/web/changelog.md"
 CACHE_PREFIX     = "/var/cache/rclone/"
 
 NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$")
@@ -532,6 +533,30 @@ def get_status():
 
 # ─── API: version ─────────────────────────────────────────────────────────────
 
+# GitHub allows 60 unauthenticated API calls an hour per address, and the page
+# asks on every load, so the answer is kept for a while.
+_release_cache = {"at": 0.0, "tag": None}
+RELEASE_CACHE_S = 600
+
+
+def _latest_release_tag():
+    """The tag of the latest GitHub release, or None if it cannot be found."""
+    now = time.time()
+    if now - _release_cache["at"] < RELEASE_CACHE_S:
+        return _release_cache["tag"]
+    tag = None
+    try:
+        req = urllib.request.Request(LATEST_RELEASE_URL, headers={
+            "Accept": "application/vnd.github+json", "User-Agent": "smb2s3"})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            tag = json.load(r).get("tag_name") or None
+    except Exception:
+        pass
+    # A failed lookup is tried again after a minute rather than ten.
+    _release_cache.update(at=now if tag else now - RELEASE_CACHE_S + 60, tag=tag)
+    return tag
+
+
 @app.route("/api/version")
 @require_login
 def get_version():
@@ -542,12 +567,8 @@ def get_version():
     except FileNotFoundError:
         pass
 
-    latest = None
-    try:
-        with urllib.request.urlopen(VERSION_URL, timeout=4) as r:
-            latest = r.read().decode().strip()
-    except Exception:
-        pass
+    tag    = _latest_release_tag()
+    latest = tag[1:] if tag and tag.startswith("v") else tag
 
     return jsonify({
         "installed":        installed,
@@ -583,8 +604,11 @@ def _changelog_since(text: str, version: str) -> str:
 @app.route("/api/changelog")
 @require_login
 def get_changelog():
+    tag = _latest_release_tag()
+    if not tag:
+        return jsonify(error="Could not find the latest release"), 503
     try:
-        with urllib.request.urlopen(CHANGELOG_URL, timeout=5) as r:
+        with urllib.request.urlopen(CHANGELOG_URL.format(tag=tag), timeout=5) as r:
             full = r.read().decode()
     except Exception:
         return jsonify(error="Could not fetch changelog"), 503
