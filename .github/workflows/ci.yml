@@ -21,6 +21,7 @@ jobs:
         run: |
           bash -n setup-lxc-r2-smb.sh
           bash -n scripts/smb2s3-update
+          bash -n scripts/package.sh
 
       - name: Referenced element IDs exist in index.html
         run: python3 .github/scripts/check_ids.py

@@ -278,13 +278,6 @@ setup_web_ui() {
 
     exec_ct "mkdir -p /opt/smb2s3/static /etc/smb2s3"
 
-    local raw_base="https://raw.githubusercontent.com/jonaskul/smb2s3/main/web"
-    exec_ct "curl -fsSL '${raw_base}/app.py'            -o /opt/smb2s3/app.py"
-    exec_ct "curl -fsSL '${raw_base}/static/index.html' -o /opt/smb2s3/static/index.html"
-    exec_ct "curl -fsSL '${raw_base}/static/app.js'     -o /opt/smb2s3/static/app.js"
-    exec_ct "curl -fsSL '${raw_base}/static/style.css'  -o /opt/smb2s3/static/style.css"
-    exec_ct "curl -fsSL '${raw_base}/static/favicon.svg' -o /opt/smb2s3/static/favicon.svg"
-
     # Base64-encode password to safely pass it into pct exec python3 -c
     local pw_b64
     pw_b64=$(printf '%s' "$WEB_ADMIN_PASSWORD" | base64 -w0)
@@ -316,10 +309,12 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
+    # The updater comes from the same place as this script; it then installs the
+    # web UI from the latest release, checked against the release's checksum, and
+    # starts the service.
     exec_ct "curl -fsSL https://raw.githubusercontent.com/jonaskul/smb2s3/main/scripts/smb2s3-update -o /usr/local/bin/smb2s3-update && chmod +x /usr/local/bin/smb2s3-update"
-    exec_ct "curl -fsSL https://raw.githubusercontent.com/jonaskul/smb2s3/main/web/version -o /etc/smb2s3/version"
-
-    exec_ct "systemctl daemon-reload && systemctl enable --now smb2s3-web"
+    exec_ct "systemctl daemon-reload && systemctl enable smb2s3-web"
+    exec_ct "/usr/local/bin/smb2s3-update" || error "Could not install the web UI from the latest release."
     info "Web UI started on port 8080."
 }
 
