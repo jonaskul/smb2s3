@@ -272,6 +272,15 @@
           <p class="settings-section__desc settings-section__desc--warn">
             Anyone with network access to port 8080 will have full access without a password.
           </p>
+          <div class="form-group">
+            <label for="s-allowed-hosts">Hostnames allowed without login</label>
+            <input type="text" id="s-allowed-hosts" placeholder="smb.home.lan, nas.local" autocomplete="off">
+          </div>
+          <p class="settings-section__desc">
+            With login disabled, the UI only answers when opened by IP address, by this
+            container's own hostname, or by a name listed here (comma-separated). This keeps
+            other websites from reaching it through your browser.
+          </p>
         </div>
 
         <div class="settings-section">

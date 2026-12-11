@@ -85,8 +85,8 @@ Rclone also evicts uploaded files automatically after ~1 hour. The button is use
 ### Settings — Admin tab
 
 - **Change password** — update the web UI admin password
-- **Disable login** — remove the login requirement entirely. Useful on isolated networks where port 8080 is not exposed to untrusted clients.
-- **Config backup / restore** — export all share definitions, credentials, and settings to a JSON file. Can also save the backup directly to a configured bucket. All data lives in the bucket — a config backup is all that is needed for disaster recovery.
+- **Disable login** — remove the login requirement entirely. Useful on isolated networks where port 8080 is not exposed to untrusted clients. While login is disabled, the UI only answers when opened by IP address, by the container's hostname, or by a name listed under *Hostnames allowed without login*, so other websites cannot reach it through your browser.
+- **Config backup / restore** — export all share definitions, credentials, and settings to a JSON file. The file holds your S3 keys in plain text: keep it somewhere safe. On restore, every value is checked and the files are rebuilt, and the container keeps its own `[global]` Samba settings. Can also save the backup directly to a configured bucket. All data lives in the bucket — a config backup is all that is needed for disaster recovery.
 
 ### Version and updates
 

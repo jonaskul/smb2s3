@@ -1,15 +1,20 @@
 import datetime
 import glob
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
+import tempfile
+import threading
 import time
 import urllib.request
 from functools import wraps
+from urllib.parse import urlsplit
 
 from flask import Flask, Response, jsonify, redirect, request, send_from_directory, session
 
@@ -31,7 +36,43 @@ NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$")
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 
-def _load_conf():
+# The dev server handles requests in threads. Every read-modify-write of a
+# config file (admin.conf, smb.conf, rclone and unit files) happens under this
+# lock, so two requests cannot interleave and lose each other's change.
+_conf_lock = threading.RLock()
+
+
+def _locked(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        with _conf_lock:
+            return f(*args, **kwargs)
+    return wrapper
+
+
+def _atomic_write(path: str, content: str, mode: int = 0o644):
+    """Replace path with content so that readers see the old or the new file,
+    never a half-written one, even if the process dies mid-write."""
+    d = os.path.dirname(path) or "."
+    # A dot-prefixed name in the same directory: os.replace needs the same
+    # filesystem, and the leading dot keeps systemd, globs and Samba off it.
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{os.path.basename(path)}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _read_conf() -> dict:
     cfg = {}
     try:
         with open(ADMIN_CONF) as f:
@@ -41,20 +82,32 @@ def _load_conf():
                     cfg[k] = v
     except FileNotFoundError:
         pass
+    return cfg
+
+
+def _write_conf(cfg: dict):
+    for k, v in cfg.items():
+        if "\n" in f"{k}{v}" or "=" in k:
+            raise ValueError(f"Invalid config entry: {k!r}")
+    _atomic_write(ADMIN_CONF, "".join(f"{k}={v}\n" for k, v in cfg.items()), 0o600)
+
+
+def _load_conf():
+    cfg = _read_conf()
     if "session_secret" not in cfg:
-        cfg["session_secret"] = secrets.token_hex(32)
-        with open(ADMIN_CONF, "a") as f:
-            f.write(f"session_secret={cfg['session_secret']}\n")
+        with _conf_lock:
+            cfg = _read_conf()
+            if "session_secret" not in cfg:
+                cfg["session_secret"] = secrets.token_hex(32)
+                _write_conf(cfg)
     return cfg
 
 
 def _save_conf_keys(updates: dict):
-    cfg = _load_conf()
-    cfg.update(updates)
-    with open(ADMIN_CONF, "w") as f:
-        for k, v in cfg.items():
-            f.write(f"{k}={v}\n")
-    os.chmod(ADMIN_CONF, 0o600)
+    with _conf_lock:
+        cfg = _load_conf()
+        cfg.update(updates)
+        _write_conf(cfg)
 
 
 _cfg = _load_conf()
@@ -108,10 +161,7 @@ def _write_mount_service(name: str):
         f"[Install]\n"
         f"WantedBy=multi-user.target\n"
     )
-    path = f"/etc/systemd/system/{_service_name(name)}"
-    with open(path, "w") as f:
-        f.write(content)
-    os.chmod(path, 0o644)
+    _atomic_write(f"/etc/systemd/system/{_service_name(name)}", content, 0o644)
 
 
 def _ensure_rclone_services():
@@ -188,9 +238,7 @@ WantedBy=timers.target
         ]:
             existing = open(path).read() if os.path.exists(path) else ""
             if existing != content:
-                with open(path, "w") as f:
-                    f.write(content)
-                os.chmod(path, mode)
+                _atomic_write(path, content, mode)
                 changed = True
         if changed:
             subprocess.run(["systemctl", "daemon-reload"], check=False)
@@ -207,6 +255,63 @@ def require_login(f):
             return f(*args, **kwargs)
         return jsonify({"error": "Unauthorized"}), 401
     return wrapper
+
+
+# ─── Cross-site and DNS-rebinding guards ─────────────────────────────────────
+
+def _host_name(netloc: str) -> str:
+    """The host part of a Host header or URL netloc, lower-case, without port."""
+    netloc = netloc.strip().lower()
+    if netloc.startswith("["):                      # [IPv6]:port
+        return netloc[1:].split("]", 1)[0]
+    if netloc.count(":") == 1:
+        return netloc.split(":", 1)[0]
+    return netloc
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _allowed_hosts(cfg: dict) -> set:
+    names = {"localhost"}
+    for n in (socket.gethostname(), socket.getfqdn()):
+        if n:
+            names.update({n.lower(), f"{n.lower()}.local"})
+    names.update(h.strip().lower() for h in cfg.get("allowed_hosts", "").split(",") if h.strip())
+    return names
+
+
+def _host_allowed(host: str, cfg: dict) -> bool:
+    return _is_ip(host) or host in _allowed_hosts(cfg)
+
+
+@app.before_request
+def _guard_requests():
+    # Refuse state-changing requests sent by another site's page. Browsers send
+    # Origin (and Sec-Fetch-Site) on cross-site POSTs; tools like curl send
+    # neither and are let through.
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            return jsonify(error="Cross-site request refused"), 403
+        origin = request.headers.get("Origin")
+        if origin and urlsplit(origin).netloc.lower() != request.host.lower():
+            return jsonify(error="Cross-site request refused"), 403
+    # Without login, a site that points its own hostname at this address (DNS
+    # rebinding) would be same-origin with the UI. Only answer to IP addresses
+    # and to names known to be this host.
+    cfg = _load_conf()
+    if cfg.get("no_auth") == "true" and not _host_allowed(_host_name(request.host), cfg):
+        return Response(
+            f"Host {request.host!r} is not allowed while login is disabled. Open the "
+            "web UI by its IP address and add this name under Settings > Admin > "
+            "Hostnames allowed without login.\n",
+            status=403, mimetype="text/plain")
+    return None
 
 
 def _verify_password(password: str) -> bool:
@@ -272,23 +377,27 @@ def _run(*cmd, input=None, check=True):
     return result
 
 
-def _parse_smb_conf():
+def _parse_smb_text(text: str) -> dict:
     sections = {}
     current = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip()
+            if current.lower() != "global":
+                sections[current] = {}
+        elif current and current.lower() != "global" and "=" in line:
+            k, _, v = line.partition("=")
+            sections[current][k.strip().lower()] = v.strip()
+    return sections
+
+
+def _parse_smb_conf():
     try:
         with open(SMB_CONF) as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("[") and line.endswith("]"):
-                    current = line[1:-1].strip()
-                    if current.lower() != "global":
-                        sections[current] = {}
-                elif current and current.lower() != "global" and "=" in line:
-                    k, _, v = line.partition("=")
-                    sections[current][k.strip().lower()] = v.strip()
+            return _parse_smb_text(f.read())
     except FileNotFoundError:
-        pass
-    return sections
+        return {}
 
 
 def _is_mounted(name: str) -> bool:
@@ -324,10 +433,7 @@ def _write_rclone_conf(name: str, access_key_id: str, secret: str,
         f"secret_access_key = {secret}\n"
         f"endpoint = {endpoint}\n"
     )
-    path = f"{RCLONE_CONF_PFX}{name}.conf"
-    with open(path, "w") as f:
-        f.write(content)
-    os.chmod(path, 0o600)
+    _atomic_write(f"{RCLONE_CONF_PFX}{name}.conf", content, 0o600)
 
 
 def _parse_rclone_conf(name: str) -> dict:
@@ -364,9 +470,9 @@ def _smb_conf_has_share(name: str) -> bool:
     return f"[{name}]" in open(SMB_CONF).read() if os.path.exists(SMB_CONF) else False
 
 
-def _smb_conf_append_share(name: str, samba_user: str):
+def _smb_share_block(name: str, samba_user: str) -> str:
     mount = f"{MOUNT_PREFIX}{name}"
-    block = (
+    return (
         f"\n[{name}]\n"
         f"   path = {mount}\n"
         f"   browseable = yes\n"
@@ -377,10 +483,22 @@ def _smb_conf_append_share(name: str, samba_user: str):
         f"   directory mask = 0755\n"
         f"   force user = root\n"
     )
-    with open(SMB_CONF, "a") as f:
-        f.write(block)
 
 
+def _read_smb_conf() -> str:
+    try:
+        with open(SMB_CONF) as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+@_locked
+def _smb_conf_append_share(name: str, samba_user: str):
+    _atomic_write(SMB_CONF, _read_smb_conf() + _smb_share_block(name, samba_user), 0o644)
+
+
+@_locked
 def _smb_conf_remove_share(name: str):
     with open(SMB_CONF) as f:
         lines = f.readlines()
@@ -394,10 +512,10 @@ def _smb_conf_remove_share(name: str):
             skip = False
         if not skip:
             out.append(line)
-    with open(SMB_CONF, "w") as f:
-        f.writelines(out)
+    _atomic_write(SMB_CONF, "".join(out), 0o644)
 
 
+@_locked
 def _smb_conf_update_user(name: str, new_user: str):
     with open(SMB_CONF) as f:
         lines = f.readlines()
@@ -411,8 +529,7 @@ def _smb_conf_update_user(name: str, new_user: str):
         if in_section and s.lower().startswith("valid users"):
             line = f"   valid users = {new_user}\n"
         out.append(line)
-    with open(SMB_CONF, "w") as f:
-        f.writelines(out)
+    _atomic_write(SMB_CONF, "".join(out), 0o644)
 
 
 def _ensure_samba_user(username: str, password: str):
@@ -623,6 +740,7 @@ def get_changelog():
 
 @app.route("/api/change-password", methods=["POST"])
 @require_login
+@_locked
 def change_password():
     data   = request.get_json(silent=True) or {}
     cur_pw = data.get("current_password", "")
@@ -668,6 +786,7 @@ def get_share(name):
 
 @app.route("/api/shares", methods=["POST"])
 @require_login
+@_locked
 def create_share():
     data          = request.get_json(silent=True) or {}
     name          = data.get("name", "")
@@ -711,6 +830,7 @@ def create_share():
 
 @app.route("/api/shares/<name>", methods=["PUT"])
 @require_login
+@_locked
 def update_share(name):
     err = _validate_name(name)
     if err:
@@ -829,6 +949,7 @@ def cache_status(name):
 
 @app.route("/api/shares/<name>/clean-cache", methods=["POST"])
 @require_login
+@_locked
 def clean_cache(name):
     err = _validate_name(name)
     if err:
@@ -858,6 +979,7 @@ def clean_cache(name):
 
 @app.route("/api/shares/<name>", methods=["DELETE"])
 @require_login
+@_locked
 def delete_share(name):
     err = _validate_name(name)
     if err:
@@ -944,17 +1066,14 @@ def _apply_snmp(enabled: bool, community: str, allowed: str):
             "extend hardware /bin/cat /proc/cpuinfo\n"
             "extend osupdate /etc/snmp/osupdate\n"
         )
-        with open(SNMP_CONF, "w") as f:
-            f.write(conf)
+        _atomic_write(SNMP_CONF, conf, 0o644)
 
         # OS update check script for LibreNMS
         osupdate = (
             "#!/bin/bash\n"
             "apt-get -s upgrade 2>/dev/null | grep -c '^Inst ' || true\n"
         )
-        with open("/etc/snmp/osupdate", "w") as f:
-            f.write(osupdate)
-        os.chmod("/etc/snmp/osupdate", 0o755)
+        _atomic_write("/etc/snmp/osupdate", osupdate, 0o755)
 
         _run("systemctl", "enable", "snmpd")
         _run("systemctl", "restart", "snmpd")
@@ -976,17 +1095,29 @@ def get_settings():
         "write_back_s":   int(cfg.get("write_back_s",   "5")),
         "checkers":       int(cfg.get("checkers",       "2")),
         "no_auth":        cfg.get("no_auth", "false") == "true",
+        "allowed_hosts":  cfg.get("allowed_hosts", ""),
     })
 
 
 @app.route("/api/settings", methods=["POST"])
 @require_login
+@_locked
 def save_settings():
     data          = request.get_json(silent=True) or {}
     snmp_enabled  = bool(data.get("snmp_enabled", False))
     no_auth       = bool(data.get("no_auth", False))
     community     = re.sub(r"[^a-zA-Z0-9_-]", "", data.get("snmp_community", "public")) or "public"
     allowed       = re.sub(r"[^a-zA-Z0-9._:/\-]", "", data.get("snmp_allowed", "").strip())
+    hosts = []
+    for h in re.split(r"[\s,]+", str(data.get("allowed_hosts", "")).lower()):
+        h = re.sub(r"[^a-z0-9.-]", "", h)
+        if h and h not in hosts:
+            hosts.append(h)
+    # Turning login off from a hostname must not lock that hostname out.
+    here = _host_name(request.host)
+    if no_auth and not _is_ip(here) and here not in hosts and here not in _allowed_hosts({}):
+        hosts.append(here)
+    allowed_hosts = ",".join(hosts)[:512]
     try:
         vfs_cache_gb  = max(1, int(data.get("vfs_cache_gb", 70)))
         transfers     = max(1, min(16,   int(data.get("transfers",    2))))
@@ -1014,6 +1145,7 @@ def save_settings():
             "snmp_community": community,
             "snmp_allowed":   allowed,
             "no_auth":        "true" if no_auth else "false",
+            "allowed_hosts":  allowed_hosts,
             **mount_settings,
         })
         # Restarting a mount drops in-flight SMB writes, so only do it when a
@@ -1032,34 +1164,144 @@ def save_settings():
 
 
 # ─── API: config backup / restore ────────────────────────────────────────────
+#
+# A backup holds admin.conf (without the session secret: with it, anyone who
+# has the file could forge a login cookie), smb.conf and each share's rclone
+# config. Restore never writes what the file says verbatim: every value is
+# checked and the files are rebuilt from it, and the systemd units are always
+# generated here. Whoever can restore could otherwise run any command as root.
 
-_BACKUP_PATHS_STATIC = [
-    "/etc/smb2s3/admin.conf",
-    "/etc/smb2s3/settings.conf",
-    "/etc/samba/smb.conf",
-]
 _RESTORE_PATH_RE = re.compile(
     r"^(/etc/smb2s3/(admin|settings)\.conf"
     r"|/etc/samba/smb\.conf"
     r"|/etc/rclone-[a-zA-Z0-9_.\-]+\.conf"
     r"|/etc/systemd/system/smb2s3-mount-[a-zA-Z0-9_.\-]+\.service)$"
 )
+_RCLONE_PATH_RE = re.compile(r"^/etc/rclone-([a-zA-Z0-9_.\-]+)\.conf$")
+
+# admin.conf keys a backup may set, and what their values must look like.
+# Anything else in a backup's admin.conf (session_secret above all) is ignored.
+_BOOL_RE  = r"true|false"
+_INT_RE   = r"[0-9]{1,6}"
+_ADMIN_RESTORE_KEYS = {
+    "username":       r"[a-zA-Z0-9_.-]{1,64}",
+    "salt":           r"[0-9a-f]{16,128}",
+    "hash":           r"[0-9a-f]{64}",
+    "no_auth":        _BOOL_RE,
+    "allowed_hosts":  r"[a-zA-Z0-9.,-]{0,512}",
+    "snmp_enabled":   _BOOL_RE,
+    "snmp_community": r"[a-zA-Z0-9_-]{1,64}",
+    "snmp_allowed":   r"[a-zA-Z0-9._:/\-]{0,128}",
+    "vfs_cache_gb":   _INT_RE,
+    "transfers":      _INT_RE,
+    "buffer_mb":      _INT_RE,
+    "write_back_s":   _INT_RE,
+    "checkers":       _INT_RE,
+}
+_SAMBA_USER_RE   = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+_RESERVED_SHARES = {"global", "homes", "printers"}
+_ENDPOINT_RE     = re.compile(r"^https?://[A-Za-z0-9.\-]+(:[0-9]{1,5})?(/[^\s]*)?$")
+_RCLONE_VALUE_RE = re.compile(r"^[\x21-\x7e]{1,256}$")   # printable, no spaces
 
 
-@app.route("/api/config-backup")
-@require_login
-def config_backup():
-    paths = list(_BACKUP_PATHS_STATIC)
-    paths += glob.glob("/etc/rclone-*.conf")
-    paths += glob.glob("/etc/systemd/system/smb2s3-mount-*.service")
+class _BadBackup(ValueError):
+    pass
+
+
+def _collect_backup() -> dict:
     files = {}
-    for p in paths:
+    cfg = _read_conf()
+    cfg.pop("session_secret", None)
+    files[ADMIN_CONF] = "".join(f"{k}={v}\n" for k, v in cfg.items())
+    smb = _read_smb_conf()
+    if smb:
+        files[SMB_CONF] = smb
+    for p in sorted(glob.glob("/etc/rclone-*.conf")):
         try:
             with open(p) as f:
                 files[p] = f.read()
         except FileNotFoundError:
             pass
-    payload = json.dumps({"version": 1, "files": files}, indent=2)
+    return {"version": 1, "files": files}
+
+
+def _check_admin_backup(text: str) -> dict:
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.strip().partition("=")
+        if k not in _ADMIN_RESTORE_KEYS:
+            continue
+        if not re.fullmatch(_ADMIN_RESTORE_KEYS[k], v):
+            raise _BadBackup(f"admin.conf: invalid value for {k}")
+        out[k] = v
+    if ("salt" in out) != ("hash" in out):
+        raise _BadBackup("admin.conf: salt and hash must come together")
+    return out
+
+
+def _check_smb_backup(text: str) -> dict:
+    """The shares in a backup's smb.conf, as {name: samba_user}."""
+    shares = {}
+    for name, attrs in _parse_smb_text(text).items():
+        if not NAME_RE.match(name) or name.lower() in _RESERVED_SHARES:
+            raise _BadBackup(f"smb.conf: invalid share name {name!r}")
+        user = attrs.get("valid users", "")
+        if not _SAMBA_USER_RE.match(user):
+            raise _BadBackup(f"smb.conf: share {name!r} has an invalid user")
+        shares[name] = user
+    return shares
+
+
+def _check_rclone_backup(name: str, text: str) -> str:
+    """A share's rclone config, rebuilt from the allowed keys only."""
+    vals, section = {}, None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if section is not None:
+                raise _BadBackup(f"rclone-{name}.conf: more than one remote")
+            section = line[1:-1].strip()
+            continue
+        k, _, v = line.partition("=")
+        vals[k.strip()] = v.strip()
+    if section != name:
+        raise _BadBackup(f"rclone-{name}.conf: remote must be named {name!r}")
+    if vals.get("type") != "s3" or vals.get("provider") not in ("Cloudflare", "Other"):
+        raise _BadBackup(f"rclone-{name}.conf: not an S3 remote")
+    if set(vals) - {"type", "provider", "access_key_id", "secret_access_key", "endpoint"}:
+        raise _BadBackup(f"rclone-{name}.conf: unexpected settings")
+    if not _ENDPOINT_RE.match(vals.get("endpoint", "")):
+        raise _BadBackup(f"rclone-{name}.conf: invalid endpoint")
+    for k in ("access_key_id", "secret_access_key"):
+        if not _RCLONE_VALUE_RE.match(vals.get(k, "")):
+            raise _BadBackup(f"rclone-{name}.conf: invalid {k}")
+    return (
+        f"[{name}]\n"
+        f"type = s3\n"
+        f"provider = {vals['provider']}\n"
+        f"access_key_id = {vals['access_key_id']}\n"
+        f"secret_access_key = {vals['secret_access_key']}\n"
+        f"endpoint = {vals['endpoint']}\n"
+    )
+
+
+def _smb_global_part() -> str:
+    """The local smb.conf up to its first share: [global] stays this host's."""
+    out = []
+    for line in _read_smb_conf().splitlines(keepends=True):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]") and s[1:-1].strip().lower() != "global":
+            break
+        out.append(line)
+    return "".join(out).rstrip("\n") + "\n"
+
+
+@app.route("/api/config-backup")
+@require_login
+def config_backup():
+    payload = json.dumps(_collect_backup(), indent=2)
     today = datetime.date.today().isoformat()
     return Response(
         payload,
@@ -1070,26 +1312,54 @@ def config_backup():
 
 @app.route("/api/config-restore", methods=["POST"])
 @require_login
+@_locked
 def config_restore():
-    data = request.get_json(force=True, silent=True)
-    if not data or data.get("version") != 1 or not isinstance(data.get("files"), dict):
+    # JSON only: a cross-site page can send text/plain without a preflight,
+    # but not application/json.
+    if not request.is_json:
+        return jsonify(error="Expected a JSON backup file"), 415
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("files"), dict):
         return jsonify(error="Invalid backup file"), 400
-    for path in data["files"]:
-        if not _RESTORE_PATH_RE.match(path):
-            return jsonify(error=f"Unexpected path in backup: {path!r}"), 400
-    for path, content in data["files"].items():
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            f.write(content)
-        if path.endswith(".conf"):
-            os.chmod(path, 0o600)
-    # Ensure mount dirs exist for any restored rclone confs
-    for path in data["files"]:
-        m = re.match(r"^/etc/rclone-([^/]+)\.conf$", path)
-        if m:
-            name = m.group(1)
-            os.makedirs(f"{MOUNT_PREFIX}{name}", exist_ok=True)
-            os.makedirs(f"{CACHE_PREFIX}{name}", exist_ok=True)
+    files = data["files"]
+
+    # Check everything before writing anything.
+    admin, shares, rclone = {}, None, {}
+    try:
+        for path, content in files.items():
+            if not isinstance(path, str) or not _RESTORE_PATH_RE.match(path):
+                raise _BadBackup(f"Unexpected path in backup: {path!r}")
+            if not isinstance(content, str):
+                raise _BadBackup(f"Invalid content for {path}")
+            if path == ADMIN_CONF:
+                admin = _check_admin_backup(content)
+            elif path == SMB_CONF:
+                shares = _check_smb_backup(content)
+            elif m := _RCLONE_PATH_RE.match(path):
+                name = m.group(1)
+                if not NAME_RE.match(name):
+                    raise _BadBackup(f"Invalid share name {name!r}")
+                rclone[name] = _check_rclone_backup(name, content)
+            # settings.conf and mount units from older backups are ignored:
+            # the units are generated from the settings below.
+        for name in shares or {}:
+            if name not in rclone and not os.path.exists(f"{RCLONE_CONF_PFX}{name}.conf"):
+                raise _BadBackup(f"Share {name!r} has no rclone config")
+    except _BadBackup as e:
+        return jsonify(error=str(e)), 400
+
+    if admin:
+        _save_conf_keys(admin)
+    for name, content in rclone.items():
+        _atomic_write(f"{RCLONE_CONF_PFX}{name}.conf", content, 0o600)
+    if shares is not None:
+        text = _smb_global_part() + "".join(_smb_share_block(n, u) for n, u in shares.items())
+        _atomic_write(SMB_CONF, text, 0o644)
+    for name in _parse_smb_conf():
+        os.makedirs(f"{MOUNT_PREFIX}{name}", exist_ok=True)
+        os.makedirs(f"{CACHE_PREFIX}{name}", exist_ok=True)
+        _write_mount_service(name)
+
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     subprocess.run(["systemctl", "restart", "smbd"], check=False)
     subprocess.run(["systemctl", "restart", "smb2s3-watchdog.timer"], check=False)
@@ -1110,17 +1380,7 @@ def config_backup_to_bucket():
     bucket = data.get("bucket", "").strip()
     if not bucket or bucket not in _parse_smb_conf():
         return jsonify(error="Unknown share"), 400
-    paths = list(_BACKUP_PATHS_STATIC)
-    paths += glob.glob("/etc/rclone-*.conf")
-    paths += glob.glob("/etc/systemd/system/smb2s3-mount-*.service")
-    files = {}
-    for p in paths:
-        try:
-            with open(p) as f:
-                files[p] = f.read()
-        except FileNotFoundError:
-            pass
-    payload  = json.dumps({"version": 1, "files": files}, indent=2).encode()
+    payload  = json.dumps(_collect_backup(), indent=2).encode()
     filename = f"smb2s3-config-{datetime.date.today().isoformat()}.json"
     conf     = f"{RCLONE_CONF_PFX}{bucket}.conf"
     result   = subprocess.run(

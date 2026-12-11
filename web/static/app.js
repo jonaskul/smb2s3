@@ -608,6 +608,7 @@
   const sChangePwBtn    = document.getElementById("s-change-pw-btn");
   const sPwMsg          = document.getElementById("s-pw-msg");
   const sNoAuth         = document.getElementById("s-no-auth");
+  const sAllowedHosts   = document.getElementById("s-allowed-hosts");
   const cfgBackupBtn      = document.getElementById("cfg-backup-btn");
   const cfgRestoreBtn     = document.getElementById("cfg-restore-btn");
   const cfgBucketRow      = document.getElementById("cfg-bucket-row");
@@ -651,6 +652,7 @@
       snmpFields.style.opacity   = cfg.snmp_enabled ? "1" : "0.4";
       snmpFields.querySelectorAll("input").forEach((i) => (i.disabled = !cfg.snmp_enabled));
       sNoAuth.checked            = cfg.no_auth;
+      sAllowedHosts.value        = (cfg.allowed_hosts || "").split(",").filter(Boolean).join(", ");
     } catch (err) {
       settingsError.textContent = err.message;
       settingsError.hidden = false;
@@ -690,6 +692,7 @@
         snmp_community: sSnmpCommunity.value.trim(),
         snmp_allowed:   sSnmpAllowed.value.trim(),
         no_auth:        sNoAuth.checked,
+        allowed_hosts:  sAllowedHosts.value.trim(),
       });
       closeSettings();
     } catch (err) {
